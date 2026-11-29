@@ -199,108 +199,74 @@ def extract_text_candidates(page, page_number, doc_name):
 # 4A. PARAGRAPH REGION EXTRACTION
 # ============================================================
 
-def extract_paragraph_candidates(page, page_number, doc_name):
+def _block_is_inside_excluded_region(block_box, excluded_regions):
     """
-    Group consecutive, geometrically aligned body-text blocks
-    into larger paragraph-like candidate regions.
+    Return True when a text block substantially belongs to an excluded
+    region such as a detected table.
 
-    Bold section headings are treated as boundaries, so body text
-    before and after a heading cannot be merged into one paragraph.
-
-    The grouping uses PDF-point coordinates.
-    Candidate bounding boxes are converted to pixels.
-    Original text-block candidates are retained separately.
+    Coordinates are PDF points. A block is excluded when at least half
+    of its area overlaps a table region, or its centre lies inside one.
     """
+    if not excluded_regions:
+        return False
 
-    blocks = []
+    x0, y0, x1, y1 = block_box
+    block_area = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+    if block_area <= 0:
+        return False
 
-    for block in page.get_text("dict")["blocks"]:
+    center_x = (x0 + x1) / 2
+    center_y = (y0 + y1) / 2
 
-        if block.get("type") != 0:
-            continue
+    for region in excluded_regions:
+        rx0, ry0, rx1, ry1 = region
 
-        lines = block.get("lines", [])
-        spans = [
-            span
-            for line in lines
-            for span in line.get("spans", [])
-        ]
+        ix0 = max(x0, rx0)
+        iy0 = max(y0, ry0)
+        ix1 = min(x1, rx1)
+        iy1 = min(y1, ry1)
 
-        text = " ".join(
-            span.get("text", "")
-            for span in spans
-        ).strip()
-
-        if not text:
-            continue
-
-        # PyMuPDF uses bit 16 in span["flags"] for bold text.
-        # Treat a block as a heading only when at least 80% of its
-        # non-whitespace characters come from bold spans. This avoids
-        # splitting ordinary paragraphs for occasional bold emphasis.
-        total_characters = sum(
-            len(span.get("text", "").strip())
-            for span in spans
-        )
-        bold_characters = sum(
-            len(span.get("text", "").strip())
-            for span in spans
-            if span.get("flags", 0) & 16
+        intersection = (
+            max(0.0, ix1 - ix0) *
+            max(0.0, iy1 - iy0)
         )
 
-        bold_ratio = (
-            bold_characters / total_characters
-            if total_characters > 0
-            else 0.0
+        center_inside = (
+            rx0 <= center_x <= rx1
+            and ry0 <= center_y <= ry1
         )
 
-        blocks.append({
-            "bbox": list(block["bbox"]),
-            "text": text,
-            "is_heading": bold_ratio >= 0.80
-        })
+        if center_inside or intersection / block_area >= 0.50:
+            return True
 
-    # Sort from top to bottom, then left to right.
-    blocks.sort(
-        key=lambda item: (
-            item["bbox"][1],
-            item["bbox"][0]
-        )
+    return False
+
+
+def _group_spatial_text_blocks(blocks):
+    """
+    Group nearby, horizontally aligned text blocks into coherent runs.
+
+    This deliberately uses conservative geometric constraints. It is
+    not a full document-layout or multi-column parser.
+    """
+    ordered = sorted(
+        blocks,
+        key=lambda item: (item["bbox"][1], item["bbox"][0])
     )
-
-    if not blocks:
-        return []
 
     groups = []
     current_group = []
 
-    for block in blocks:
-
-        # A heading closes the preceding body group and is not itself
-        # included in a paragraph candidate. It remains available as
-        # an individual "text" candidate from extract_text_candidates().
-        if block["is_heading"]:
-            if current_group:
-                groups.append(current_group)
-                current_group = []
-            continue
-
+    for block in ordered:
         if not current_group:
             current_group = [block]
             continue
 
-        previous = current_group[-1]
-
-        previous_box = previous["bbox"]
+        previous_box = current_group[-1]["bbox"]
         current_box = block["bbox"]
 
-        vertical_gap = (
-            current_box[1] - previous_box[3]
-        )
-
-        left_shift = abs(
-            current_box[0] - previous_box[0]
-        )
+        vertical_gap = current_box[1] - previous_box[3]
+        left_shift = abs(current_box[0] - previous_box[0])
 
         horizontal_overlap = max(
             0.0,
@@ -320,11 +286,9 @@ def extract_paragraph_candidates(page, page_number, doc_name):
         )
 
         should_group = (
-            -5.0 <= vertical_gap
-            <= MAX_PARAGRAPH_VERTICAL_GAP
+            -5.0 <= vertical_gap <= MAX_PARAGRAPH_VERTICAL_GAP
             and left_shift <= MAX_PARAGRAPH_LEFT_SHIFT
-            and overlap_ratio
-            >= MIN_PARAGRAPH_HORIZONTAL_OVERLAP
+            and overlap_ratio >= MIN_PARAGRAPH_HORIZONTAL_OVERLAP
         )
 
         if should_group:
@@ -336,11 +300,99 @@ def extract_paragraph_candidates(page, page_number, doc_name):
     if current_group:
         groups.append(current_group)
 
+    return groups
+
+
+def extract_paragraph_candidates(
+    page,
+    page_number,
+    doc_name,
+    excluded_regions=None
+):
+    """
+    Group consecutive, geometrically aligned body-text blocks into
+    paragraph-like candidates.
+
+    Text blocks substantially inside detected table regions are
+    excluded. Bold section headings remain boundaries.
+
+    excluded_regions must contain PDF-point bounding boxes.
+    Candidate bounding boxes are converted to pixels.
+    """
+    blocks = []
+
+    for block in page.get_text("dict")["blocks"]:
+        if block.get("type") != 0:
+            continue
+
+        block_box = list(block["bbox"])
+
+        if _block_is_inside_excluded_region(
+            block_box, excluded_regions
+        ):
+            continue
+
+        spans = [
+            span
+            for line in block.get("lines", [])
+            for span in line.get("spans", [])
+        ]
+
+        text = " ".join(
+            span.get("text", "")
+            for span in spans
+        ).strip()
+
+        if not text:
+            continue
+
+        total_characters = sum(
+            len(span.get("text", "").strip())
+            for span in spans
+        )
+        bold_characters = sum(
+            len(span.get("text", "").strip())
+            for span in spans
+            if span.get("flags", 0) & 16
+        )
+
+        bold_ratio = (
+            bold_characters / total_characters
+            if total_characters > 0
+            else 0.0
+        )
+
+        blocks.append({
+            "bbox": block_box,
+            "text": text,
+            "is_heading": bold_ratio >= 0.80
+        })
+
+    # Headings terminate paragraph runs and are not grouped into them.
+    body_blocks = []
+    paragraph_groups = []
+
+    for block in sorted(
+        blocks,
+        key=lambda item: (item["bbox"][1], item["bbox"][0])
+    ):
+        if block["is_heading"]:
+            if body_blocks:
+                paragraph_groups.extend(
+                    _group_spatial_text_blocks(body_blocks)
+                )
+                body_blocks = []
+        else:
+            body_blocks.append(block)
+
+    if body_blocks:
+        paragraph_groups.extend(
+            _group_spatial_text_blocks(body_blocks)
+        )
+
     candidates = []
 
-    for group in groups:
-
-        # Single blocks are already represented by text candidates.
+    for group in paragraph_groups:
         if len(group) < 2:
             continue
 
@@ -382,16 +434,19 @@ def extract_text_window_candidates(
     doc_name,
     window_size=TEXT_WINDOW_SIZE,
     stride=TEXT_WINDOW_STRIDE,
+    excluded_regions=None
 ):
     """
-    Create overlapping windows from consecutive PDF text blocks.
+    Create fixed-size windows within coherent spatial text runs.
+
+    Text blocks substantially inside detected table regions are
+    excluded. A window cannot cross a large spatial gap or a change
+    in horizontal alignment.
 
     Windows are generated independently of evidence annotations.
-    Coordinates are converted from PDF points to 300-DPI pixels.
-    Only complete windows are emitted; shorter page tails remain
-    represented by individual text and paragraph candidates.
+    Coordinates and excluded_regions use PDF points; output boxes
+    use 300-DPI pixel coordinates.
     """
-
     if window_size < 2:
         raise ValueError("window_size must be at least 2")
     if stride < 1:
@@ -401,6 +456,13 @@ def extract_text_window_candidates(
 
     for block in page.get_text("dict")["blocks"]:
         if block.get("type") != 0:
+            continue
+
+        block_box = list(block["bbox"])
+
+        if _block_is_inside_excluded_region(
+            block_box, excluded_regions
+        ):
             continue
 
         text = " ".join(
@@ -413,49 +475,53 @@ def extract_text_window_candidates(
             continue
 
         blocks.append({
-            "bbox": list(block["bbox"]),
-            "text": text,
+            "bbox": block_box,
+            "text": text
         })
 
-    # Match the established diagnostic ordering: top-to-bottom,
-    # then left-to-right. Do not use annotation boxes here.
-    blocks.sort(
-        key=lambda item: (
-            item["bbox"][1],
-            item["bbox"][0],
-        )
-    )
-
+    # Form separate spatial runs before constructing windows.
+    runs = _group_spatial_text_blocks(blocks)
     candidates = []
 
-    if len(blocks) < window_size:
-        return candidates
+    for run in runs:
+        if len(run) < window_size:
+            continue
 
-    for start in range(0, len(blocks) - window_size + 1, stride):
-        window = blocks[start:start + window_size]
+        last_start = len(run) - window_size
+        starts = list(range(0, last_start + 1, stride))
 
-        x0 = min(item["bbox"][0] for item in window)
-        y0 = min(item["bbox"][1] for item in window)
-        x1 = max(item["bbox"][2] for item in window)
-        y1 = max(item["bbox"][3] for item in window)
+        # Include the final complete window even when stride does not
+        # land exactly on its start position.
+        if starts[-1] != last_start:
+            starts.append(last_start)
 
-        box = [
-            round(x0 * SCALE),
-            round(y0 * SCALE),
-            round(x1 * SCALE),
-            round(y1 * SCALE),
-        ]
+        for start in starts:
+            window = run[start:start + window_size]
 
-        window_text = " ".join(item["text"] for item in window)
+            x0 = min(item["bbox"][0] for item in window)
+            y0 = min(item["bbox"][1] for item in window)
+            x1 = max(item["bbox"][2] for item in window)
+            y1 = max(item["bbox"][3] for item in window)
 
-        add_candidate(
-            candidates,
-            doc_name,
-            page_number,
-            "text_window",
-            box,
-            window_text,
-        )
+            box = [
+                round(x0 * SCALE),
+                round(y0 * SCALE),
+                round(x1 * SCALE),
+                round(y1 * SCALE)
+            ]
+
+            window_text = " ".join(
+                item["text"] for item in window
+            )
+
+            add_candidate(
+                candidates,
+                doc_name,
+                page_number,
+                "text_window",
+                box,
+                window_text
+            )
 
     return candidates
 
@@ -835,6 +901,10 @@ def extract_page_candidates(page, page_number, doc_name):
     """
     Extract all candidate types from one PDF page.
 
+    Table regions are detected first and supplied to paragraph and
+    text-window extraction so table-cell text is not mixed into
+    ordinary prose candidates.
+
     Candidate types:
         text
         paragraph
@@ -842,10 +912,9 @@ def extract_page_candidates(page, page_number, doc_name):
         image
         table
     """
-
     candidates = []
 
-    # 1. Individual text-block candidates.
+    # 1. Individual text-block candidates are always retained.
     candidates.extend(
         extract_text_candidates(
             page,
@@ -854,26 +923,57 @@ def extract_page_candidates(page, page_number, doc_name):
         )
     )
 
-    # 2. Paragraph candidates.
+    # 2. Detect native tables before generating paragraphs/windows.
+    native_candidates, native_boxes = extract_native_tables(
+        page,
+        page_number,
+        doc_name
+    )
+    candidates.extend(native_candidates)
+
+    # 3. Detect layout-based tables, suppressing duplicates of native
+    #    detections. These candidates are also retained.
+    layout_candidates = extract_layout_tables(
+        page,
+        page_number,
+        doc_name,
+        native_boxes
+    )
+    candidates.extend(layout_candidates)
+
+    # Build a common list of excluded table regions in PDF points.
+    # Native boxes are already in PDF points. Layout candidate boxes
+    # are stored in pixels, so convert them back to PDF points.
+    table_regions = [list(box) for box in native_boxes]
+
+    for candidate in layout_candidates:
+        table_regions.append([
+            value / SCALE
+            for value in candidate["bbox"]
+        ])
+
+    # 4. Paragraph candidates exclude text blocks belonging to tables.
     candidates.extend(
         extract_paragraph_candidates(
             page,
             page_number,
-            doc_name
+            doc_name,
+            excluded_regions=table_regions
         )
     )
 
-    # 3. Fixed-size text windows.
-    # Generated on every page, without consulting evidence annotations.
+    # 5. Text windows are generated only within coherent non-table
+    #    spatial runs.
     candidates.extend(
         extract_text_window_candidates(
             page,
             page_number,
-            doc_name
+            doc_name,
+            excluded_regions=table_regions
         )
     )
 
-    # 4. Embedded image candidates.
+    # 6. Embedded image candidates remain unchanged.
     candidates.extend(
         extract_image_candidates(
             page,
@@ -881,25 +981,6 @@ def extract_page_candidates(page, page_number, doc_name):
             doc_name
         )
     )
-
-    # 5. Native table candidates.
-    native_candidates, native_boxes = extract_native_tables(
-        page,
-        page_number,
-        doc_name
-    )
-
-    candidates.extend(native_candidates)
-
-    # 6. Layout-based table fallback.
-    layout_candidates = extract_layout_tables(
-        page,
-        page_number,
-        doc_name,
-        native_boxes
-    )
-
-    candidates.extend(layout_candidates)
 
     return candidates
 
