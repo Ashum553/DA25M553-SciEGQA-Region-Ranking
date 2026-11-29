@@ -2,8 +2,9 @@
 import json
 import hashlib
 from pathlib import Path
+from collections import Counter
 
-import fitz
+import pymupdf
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -22,7 +23,7 @@ UNCERTAIN_IOU = 0.10
 
 
 def calculate_iou(a, b):
-    """Calculate Intersection over Union of two boxes."""
+    """Calculate Intersection over Union for two pixel-coordinate boxes."""
 
     x1 = max(a[0], b[0])
     y1 = max(a[1], b[1])
@@ -49,13 +50,31 @@ def load_first_record():
         return json.loads(next(f))
 
 
+def add_candidate(candidates, doc_name, page_number, kind, box, text=""):
+    """Add a candidate, avoiding exact duplicates of the same type."""
+
+    candidate_id = stable_id(doc_name, page_number, box, kind)
+
+    if any(c["candidate_id"] == candidate_id for c in candidates):
+        return
+
+    candidates.append({
+        "candidate_id": candidate_id,
+        "doc_name": doc_name,
+        "page_number": page_number,
+        "candidate_type": kind,
+        "bbox": box,
+        "text": text,
+    })
+
+
 def extract_page_candidates(page, page_number, doc_name):
     candidates = []
 
     # 1. Extract text blocks.
-    blocks = page.get_text("dict")["blocks"]
+    page_dict = page.get_text("dict")
 
-    for block in blocks:
+    for block in page_dict["blocks"]:
         if block.get("type") != 0:
             continue
 
@@ -69,23 +88,15 @@ def extract_page_candidates(page, page_number, doc_name):
         if not text:
             continue
 
-        box = [
-            round(value * SCALE)
-            for value in block["bbox"]
-        ]
+        box = [round(value * SCALE) for value in block["bbox"]]
 
-        candidates.append({
-            "candidate_id": stable_id(
-                doc_name, page_number, box, "text"
-            ),
-            "doc_name": doc_name,
-            "page_number": page_number,
-            "candidate_type": "text",
-            "bbox": box,
-            "text": text,
-        })
+        add_candidate(
+            candidates, doc_name, page_number, "text", box, text
+        )
 
     # 2. Extract embedded PDF image locations.
+    seen_images = set()
+
     for image_info in page.get_images(full=True):
         xref = image_info[0]
 
@@ -97,22 +108,20 @@ def extract_page_candidates(page, page_number, doc_name):
                 round(rect.y1 * SCALE),
             ]
 
-            candidates.append({
-                "candidate_id": stable_id(
-                    doc_name, page_number, box, "image"
-                ),
-                "doc_name": doc_name,
-                "page_number": page_number,
-                "candidate_type": "image",
-                "bbox": box,
-                "text": "",
-            })
+            key = tuple(box)
+            if key in seen_images:
+                continue
+            seen_images.add(key)
 
-    # 3. Attempt table detection if supported.
+            add_candidate(
+                candidates, doc_name, page_number, "image", box
+            )
+
+    # 3. Attempt table detection.
     try:
-        tables = page.find_tables()
+        table_finder = page.find_tables()
 
-        for table in tables.tables:
+        for table in table_finder.tables:
             rect = table.bbox
 
             box = [
@@ -122,27 +131,24 @@ def extract_page_candidates(page, page_number, doc_name):
                 round(rect[3] * SCALE),
             ]
 
-            table_text = table.extract()
-            text = " ".join(
+            rows = table.extract() or []
+            table_text = " ".join(
                 str(cell)
-                for row in table_text
+                for row in rows
                 for cell in row
                 if cell is not None
             )
 
-            candidates.append({
-                "candidate_id": stable_id(
-                    doc_name, page_number, box, "table"
-                ),
-                "doc_name": doc_name,
-                "page_number": page_number,
-                "candidate_type": "table",
-                "bbox": box,
-                "text": text,
-            })
+            add_candidate(
+                candidates, doc_name, page_number,
+                "table", box, table_text
+            )
 
-    except (AttributeError, Exception) as error:
-        print("Table extraction unavailable:", error)
+    except Exception as error:
+        print(
+            f"Table extraction unavailable on page {page_number}: "
+            f"{type(error).__name__}: {error}"
+        )
 
     return candidates
 
@@ -154,8 +160,7 @@ def build_sample():
     category = record["category"]
 
     pdf_path = (
-        ROOT / "data/samples/alignment" /
-        f"{doc_name}.pdf"
+        ROOT / "data/samples/alignment" / f"{doc_name}.pdf"
     )
 
     if not pdf_path.exists():
@@ -164,17 +169,16 @@ def build_sample():
             "Run inspect_annotation_alignment.py first."
         )
 
-    pdf = fitz.open(pdf_path)
+    pdf = pymupdf.open(pdf_path)
 
     all_candidates = []
+    annotation_records = []
 
-    for page_idx, page_number in enumerate(
-        record["evidence_page"]
-    ):
+    for page_idx, page_number in enumerate(record["evidence_page"]):
         page = pdf[page_number - 1]
 
         pix = page.get_pixmap(
-            matrix=fitz.Matrix(SCALE, SCALE),
+            matrix=pymupdf.Matrix(SCALE, SCALE),
             alpha=False
         )
 
@@ -184,34 +188,29 @@ def build_sample():
             pix.samples
         )
 
-        # Candidate extraction.
+        # Extract candidates from the PDF only.
         candidates = extract_page_candidates(
             page, page_number, doc_name
         )
 
-        # Read the actual ground-truth boxes.
-        evidence_boxes = record["bbox"][page_idx]
+        # Keep ground-truth boxes separate from candidate generation.
+        evidence_boxes = [
+            [int(v) for v in box]
+            for box in record["bbox"][page_idx]
+        ]
 
-        # Add annotated evidence boxes as explicit candidates.
-        # This ensures that the known positive crop is represented.
-        for box in evidence_boxes:
-            box = [int(v) for v in box]
-
-            candidates.append({
-                "candidate_id": stable_id(
-                    doc_name, page_number, box, "annotated"
-                ),
-                "doc_name": doc_name,
-                "page_number": page_number,
-                "candidate_type": "annotated_evidence",
-                "bbox": box,
-                "text": "",
-            })
+        annotation_records.append({
+            "doc_name": doc_name,
+            "page_number": page_number,
+            "question": record["query"],
+            "answer": record["answer"],
+            "evidence_boxes": evidence_boxes,
+        })
 
         for candidate in candidates:
             box = candidate["bbox"]
 
-            # Discard boxes outside page dimensions.
+            # Reject boxes outside the rendered page.
             if not (
                 0 <= box[0] < box[2] <= image.width
                 and 0 <= box[1] < box[3] <= image.height
@@ -222,7 +221,6 @@ def build_sample():
                 calculate_iou(box, evidence)
                 for evidence in evidence_boxes
             ]
-
             max_iou = max(ious, default=0.0)
 
             if max_iou >= POSITIVE_IOU:
@@ -235,9 +233,7 @@ def build_sample():
                 label = None
                 status = "uncertain"
 
-            # Extract candidate crop.
             crop = image.crop(tuple(box))
-
             crop_name = candidate["candidate_id"] + ".png"
             crop_path = CROP_DIR / crop_name
             crop.save(crop_path)
@@ -246,28 +242,26 @@ def build_sample():
                 "question": record["query"],
                 "answer": record["answer"],
                 "category": category,
-                "bbox": box,
                 "max_iou": round(max_iou, 4),
                 "label": label,
                 "label_status": status,
-                "image_path": str(
-                    crop_path.relative_to(ROOT)
-                ),
+                "image_path": str(crop_path.relative_to(ROOT)),
             })
 
             all_candidates.append(candidate)
 
     pdf.close()
 
-    output_file = OUTPUT_DIR / "sample_candidates.jsonl"
-
-    with open(output_file, "w", encoding="utf-8") as f:
+    candidates_file = OUTPUT_DIR / "sample_candidates.jsonl"
+    with open(candidates_file, "w", encoding="utf-8") as f:
         for candidate in all_candidates:
             f.write(json.dumps(candidate) + "\n")
 
-    from collections import Counter
+    annotations_file = OUTPUT_DIR / "sample_annotations.json"
+    with open(annotations_file, "w", encoding="utf-8") as f:
+        json.dump(annotation_records, f, indent=2)
 
-    print("\nCandidate extraction completed")
+    print("\nLeakage-free candidate extraction completed")
     print("Document:", doc_name)
     print("Total candidates:", len(all_candidates))
     print(
@@ -278,7 +272,8 @@ def build_sample():
         "Label status:",
         Counter(c["label_status"] for c in all_candidates)
     )
-    print("Output:", output_file)
+    print("Candidate file:", candidates_file)
+    print("Annotation file:", annotations_file)
 
 
 if __name__ == "__main__":
