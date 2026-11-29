@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+
+# macOS
+.DS_Store
+
+# Dataset files
+data/raw/*
+data/processed/*
+data/samples/*
+
+# Keep dataset documentation
+!data/raw/README.md
+!data/processed/README.md
+
+# Model weights and caches
+models/
+checkpoints/
+.cache/
+*.safetensors
+*.pt
+*.pth
+
+# Experiment outputs
+logs/
+*.log
+
+# Jupyter
+.ipynb_checkpoints/
+
+# IDE
+.vscode/
+.idea/
