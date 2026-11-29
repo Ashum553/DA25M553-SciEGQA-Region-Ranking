@@ -1,4 +1,5 @@
 
+
 import json
 import hashlib
 from pathlib import Path
@@ -39,6 +40,16 @@ MIN_X_OVERLAP_RATIO = 0.70
 # Duplicate threshold between native and layout table candidates.
 TABLE_DUPLICATE_IOU = 0.50
 
+# Paragraph grouping settings (PDF points).
+MAX_PARAGRAPH_VERTICAL_GAP = 25.0
+MAX_PARAGRAPH_LEFT_SHIFT = 100.0
+MIN_PARAGRAPH_HORIZONTAL_OVERLAP = 0.70
+
+# Fixed text-window candidates. These are generated on every page,
+# independently of evidence annotations.
+TEXT_WINDOW_SIZE = 8
+TEXT_WINDOW_STRIDE = 2
+
 
 # ============================================================
 # 2. BOUNDING BOX UTILITIES
@@ -51,7 +62,7 @@ def calculate_iou(a, b):
     Both boxes must use the same coordinate system.
 
     Box format:
-    [x0, y0, x1, y1]
+        [x0, y0, x1, y1]
     """
 
     x1 = max(a[0], b[0])
@@ -125,8 +136,8 @@ def add_candidate(
     )
 
     if any(
-        c["candidate_id"] == candidate_id
-        for c in candidates
+        candidate["candidate_id"] == candidate_id
+        for candidate in candidates
     ):
         return
 
@@ -136,7 +147,7 @@ def add_candidate(
         "page_number": page_number,
         "candidate_type": kind,
         "bbox": box,
-        "text": text,
+        "text": text
     })
 
 
@@ -145,7 +156,7 @@ def add_candidate(
 # ============================================================
 
 def extract_text_candidates(page, page_number, doc_name):
-    """Extract text blocks from a PDF page."""
+    """Extract individual text blocks from a PDF page."""
 
     candidates = []
 
@@ -185,6 +196,271 @@ def extract_text_candidates(page, page_number, doc_name):
 
 
 # ============================================================
+# 4A. PARAGRAPH REGION EXTRACTION
+# ============================================================
+
+def extract_paragraph_candidates(page, page_number, doc_name):
+    """
+    Group consecutive, geometrically aligned body-text blocks
+    into larger paragraph-like candidate regions.
+
+    Bold section headings are treated as boundaries, so body text
+    before and after a heading cannot be merged into one paragraph.
+
+    The grouping uses PDF-point coordinates.
+    Candidate bounding boxes are converted to pixels.
+    Original text-block candidates are retained separately.
+    """
+
+    blocks = []
+
+    for block in page.get_text("dict")["blocks"]:
+
+        if block.get("type") != 0:
+            continue
+
+        lines = block.get("lines", [])
+        spans = [
+            span
+            for line in lines
+            for span in line.get("spans", [])
+        ]
+
+        text = " ".join(
+            span.get("text", "")
+            for span in spans
+        ).strip()
+
+        if not text:
+            continue
+
+        # PyMuPDF uses bit 16 in span["flags"] for bold text.
+        # Treat a block as a heading only when at least 80% of its
+        # non-whitespace characters come from bold spans. This avoids
+        # splitting ordinary paragraphs for occasional bold emphasis.
+        total_characters = sum(
+            len(span.get("text", "").strip())
+            for span in spans
+        )
+        bold_characters = sum(
+            len(span.get("text", "").strip())
+            for span in spans
+            if span.get("flags", 0) & 16
+        )
+
+        bold_ratio = (
+            bold_characters / total_characters
+            if total_characters > 0
+            else 0.0
+        )
+
+        blocks.append({
+            "bbox": list(block["bbox"]),
+            "text": text,
+            "is_heading": bold_ratio >= 0.80
+        })
+
+    # Sort from top to bottom, then left to right.
+    blocks.sort(
+        key=lambda item: (
+            item["bbox"][1],
+            item["bbox"][0]
+        )
+    )
+
+    if not blocks:
+        return []
+
+    groups = []
+    current_group = []
+
+    for block in blocks:
+
+        # A heading closes the preceding body group and is not itself
+        # included in a paragraph candidate. It remains available as
+        # an individual "text" candidate from extract_text_candidates().
+        if block["is_heading"]:
+            if current_group:
+                groups.append(current_group)
+                current_group = []
+            continue
+
+        if not current_group:
+            current_group = [block]
+            continue
+
+        previous = current_group[-1]
+
+        previous_box = previous["bbox"]
+        current_box = block["bbox"]
+
+        vertical_gap = (
+            current_box[1] - previous_box[3]
+        )
+
+        left_shift = abs(
+            current_box[0] - previous_box[0]
+        )
+
+        horizontal_overlap = max(
+            0.0,
+            min(previous_box[2], current_box[2])
+            - max(previous_box[0], current_box[0])
+        )
+
+        shorter_width = min(
+            previous_box[2] - previous_box[0],
+            current_box[2] - current_box[0]
+        )
+
+        overlap_ratio = (
+            horizontal_overlap / shorter_width
+            if shorter_width > 0
+            else 0.0
+        )
+
+        should_group = (
+            -5.0 <= vertical_gap
+            <= MAX_PARAGRAPH_VERTICAL_GAP
+            and left_shift <= MAX_PARAGRAPH_LEFT_SHIFT
+            and overlap_ratio
+            >= MIN_PARAGRAPH_HORIZONTAL_OVERLAP
+        )
+
+        if should_group:
+            current_group.append(block)
+        else:
+            groups.append(current_group)
+            current_group = [block]
+
+    if current_group:
+        groups.append(current_group)
+
+    candidates = []
+
+    for group in groups:
+
+        # Single blocks are already represented by text candidates.
+        if len(group) < 2:
+            continue
+
+        x0 = min(item["bbox"][0] for item in group)
+        y0 = min(item["bbox"][1] for item in group)
+        x1 = max(item["bbox"][2] for item in group)
+        y1 = max(item["bbox"][3] for item in group)
+
+        box = [
+            round(x0 * SCALE),
+            round(y0 * SCALE),
+            round(x1 * SCALE),
+            round(y1 * SCALE)
+        ]
+
+        paragraph_text = " ".join(
+            item["text"] for item in group
+        )
+
+        add_candidate(
+            candidates,
+            doc_name,
+            page_number,
+            "paragraph",
+            box,
+            paragraph_text
+        )
+
+    return candidates
+
+
+# ============================================================
+# 4B. FIXED-SIZE TEXT WINDOW EXTRACTION
+# ============================================================
+
+def extract_text_window_candidates(
+    page,
+    page_number,
+    doc_name,
+    window_size=TEXT_WINDOW_SIZE,
+    stride=TEXT_WINDOW_STRIDE,
+):
+    """
+    Create overlapping windows from consecutive PDF text blocks.
+
+    Windows are generated independently of evidence annotations.
+    Coordinates are converted from PDF points to 300-DPI pixels.
+    Only complete windows are emitted; shorter page tails remain
+    represented by individual text and paragraph candidates.
+    """
+
+    if window_size < 2:
+        raise ValueError("window_size must be at least 2")
+    if stride < 1:
+        raise ValueError("stride must be at least 1")
+
+    blocks = []
+
+    for block in page.get_text("dict")["blocks"]:
+        if block.get("type") != 0:
+            continue
+
+        text = " ".join(
+            span.get("text", "")
+            for line in block.get("lines", [])
+            for span in line.get("spans", [])
+        ).strip()
+
+        if not text:
+            continue
+
+        blocks.append({
+            "bbox": list(block["bbox"]),
+            "text": text,
+        })
+
+    # Match the established diagnostic ordering: top-to-bottom,
+    # then left-to-right. Do not use annotation boxes here.
+    blocks.sort(
+        key=lambda item: (
+            item["bbox"][1],
+            item["bbox"][0],
+        )
+    )
+
+    candidates = []
+
+    if len(blocks) < window_size:
+        return candidates
+
+    for start in range(0, len(blocks) - window_size + 1, stride):
+        window = blocks[start:start + window_size]
+
+        x0 = min(item["bbox"][0] for item in window)
+        y0 = min(item["bbox"][1] for item in window)
+        x1 = max(item["bbox"][2] for item in window)
+        y1 = max(item["bbox"][3] for item in window)
+
+        box = [
+            round(x0 * SCALE),
+            round(y0 * SCALE),
+            round(x1 * SCALE),
+            round(y1 * SCALE),
+        ]
+
+        window_text = " ".join(item["text"] for item in window)
+
+        add_candidate(
+            candidates,
+            doc_name,
+            page_number,
+            "text_window",
+            box,
+            window_text,
+        )
+
+    return candidates
+
+
+# ============================================================
 # 5. IMAGE REGION EXTRACTION
 # ============================================================
 
@@ -204,7 +480,7 @@ def extract_image_candidates(page, page_number, doc_name):
                 round(rect.x0 * SCALE),
                 round(rect.y0 * SCALE),
                 round(rect.x1 * SCALE),
-                round(rect.y1 * SCALE),
+                round(rect.y1 * SCALE)
             ]
 
             key = tuple(box)
@@ -256,7 +532,7 @@ def extract_native_tables(page, page_number, doc_name):
                 round(rect[0] * SCALE),
                 round(rect[1] * SCALE),
                 round(rect[2] * SCALE),
-                round(rect[3] * SCALE),
+                round(rect[3] * SCALE)
             ]
 
             rows = table.extract() or []
@@ -320,7 +596,7 @@ def extract_horizontal_rectangles(page):
                 rules.append({
                     "x0": rect.x0,
                     "x1": rect.x1,
-                    "y": (rect.y0 + rect.y1) / 2,
+                    "y": (rect.y0 + rect.y1) / 2
                 })
 
     return rules
@@ -334,7 +610,7 @@ def merge_adjacent_rules(rules):
 
     rules = sorted(
         rules,
-        key=lambda r: (r["y"], r["x0"])
+        key=lambda rule: (rule["y"], rule["x0"])
     )
 
     merged = []
@@ -354,7 +630,6 @@ def merge_adjacent_rules(rules):
                     rule["x0"] <= group["x1"] + 1.0
                     and rule["x1"] >= group["x0"] - 1.0
                 ):
-
                     match = group
                     break
 
@@ -364,7 +639,7 @@ def merge_adjacent_rules(rules):
                 "x0": rule["x0"],
                 "x1": rule["x1"],
                 "y": rule["y"],
-                "parts": 1,
+                "parts": 1
             })
 
         else:
@@ -389,7 +664,7 @@ def merge_adjacent_rules(rules):
 
     return sorted(
         merged,
-        key=lambda r: r["y"]
+        key=lambda rule: rule["y"]
     )
 
 
@@ -423,7 +698,7 @@ def find_layout_table_candidates(page):
 
             text_blocks.append({
                 "bbox": block["bbox"],
-                "text": text,
+                "text": text
             })
 
     candidates = []
@@ -477,7 +752,7 @@ def find_layout_table_candidates(page):
             ]
 
             inside.sort(
-                key=lambda b: b["bbox"][1]
+                key=lambda block: block["bbox"][1]
             )
 
             # Require at least three text blocks.
@@ -487,19 +762,19 @@ def find_layout_table_candidates(page):
             candidate_box = [
                 x0,
                 min(
-                    b["bbox"][1]
-                    for b in inside
+                    block["bbox"][1]
+                    for block in inside
                 ),
                 x1,
-                bottom["y"],
+                bottom["y"]
             ]
 
             candidates.append({
                 "bbox": candidate_box,
                 "text": " ".join(
-                    b["text"]
-                    for b in inside
-                ),
+                    block["text"]
+                    for block in inside
+                )
             })
 
     return candidates
@@ -557,11 +832,20 @@ def extract_layout_tables(
 # ============================================================
 
 def extract_page_candidates(page, page_number, doc_name):
-    """Extract text, image and table candidates from one page."""
+    """
+    Extract all candidate types from one PDF page.
+
+    Candidate types:
+        text
+        paragraph
+        text_window
+        image
+        table
+    """
 
     candidates = []
 
-    # 1. Text candidates.
+    # 1. Individual text-block candidates.
     candidates.extend(
         extract_text_candidates(
             page,
@@ -570,7 +854,26 @@ def extract_page_candidates(page, page_number, doc_name):
         )
     )
 
-    # 2. Embedded image candidates.
+    # 2. Paragraph candidates.
+    candidates.extend(
+        extract_paragraph_candidates(
+            page,
+            page_number,
+            doc_name
+        )
+    )
+
+    # 3. Fixed-size text windows.
+    # Generated on every page, without consulting evidence annotations.
+    candidates.extend(
+        extract_text_window_candidates(
+            page,
+            page_number,
+            doc_name
+        )
+    )
+
+    # 4. Embedded image candidates.
     candidates.extend(
         extract_image_candidates(
             page,
@@ -579,7 +882,7 @@ def extract_page_candidates(page, page_number, doc_name):
         )
     )
 
-    # 3. Native table candidates.
+    # 5. Native table candidates.
     native_candidates, native_boxes = extract_native_tables(
         page,
         page_number,
@@ -588,7 +891,7 @@ def extract_page_candidates(page, page_number, doc_name):
 
     candidates.extend(native_candidates)
 
-    # 4. Layout-based table fallback.
+    # 6. Layout-based table fallback.
     layout_candidates = extract_layout_tables(
         page,
         page_number,
@@ -612,9 +915,9 @@ def load_first_record():
         TRAIN_FILE,
         "r",
         encoding="utf-8"
-    ) as f:
+    ) as file:
 
-        return json.loads(next(f))
+        return json.loads(next(file))
 
 
 # ============================================================
@@ -663,7 +966,7 @@ def build_sample():
             pix.samples
         )
 
-        # Extract candidates independently of annotations.
+        # Candidate extraction is independent of annotations.
         candidates = extract_page_candidates(
             page,
             page_number,
@@ -672,7 +975,7 @@ def build_sample():
 
         # Keep annotations separate from candidate generation.
         evidence_boxes = [
-            [int(v) for v in box]
+            [int(value) for value in box]
             for box in record["bbox"][page_idx]
         ]
 
@@ -681,7 +984,7 @@ def build_sample():
             "page_number": page_number,
             "question": record["query"],
             "answer": record["answer"],
-            "evidence_boxes": evidence_boxes,
+            "evidence_boxes": evidence_boxes
         })
 
         for candidate in candidates:
@@ -746,7 +1049,7 @@ def build_sample():
                 "label_status": status,
                 "image_path": str(
                     crop_path.relative_to(ROOT)
-                ),
+                )
             })
 
             all_candidates.append(candidate)
@@ -762,10 +1065,10 @@ def build_sample():
         candidates_file,
         "w",
         encoding="utf-8"
-    ) as f:
+    ) as file:
 
         for candidate in all_candidates:
-            f.write(
+            file.write(
                 json.dumps(candidate) + "\n"
             )
 
@@ -778,11 +1081,11 @@ def build_sample():
         annotations_file,
         "w",
         encoding="utf-8"
-    ) as f:
+    ) as file:
 
         json.dump(
             annotation_records,
-            f,
+            file,
             indent=2
         )
 
@@ -795,16 +1098,16 @@ def build_sample():
     print(
         "Candidate types:",
         Counter(
-            c["candidate_type"]
-            for c in all_candidates
+            candidate["candidate_type"]
+            for candidate in all_candidates
         )
     )
 
     print(
         "Label status:",
         Counter(
-            c["label_status"]
-            for c in all_candidates
+            candidate["label_status"]
+            for candidate in all_candidates
         )
     )
 
