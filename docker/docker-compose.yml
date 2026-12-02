@@ -1,0 +1,19 @@
+services:
+  sciegqa:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: sciegqa:cpu
+    container_name: sciegqa-cpu
+    working_dir: /workspace
+    stdin_open: true
+    tty: true
+    environment:
+      HF_HOME: /root/.cache/huggingface
+      TOKENIZERS_PARALLELISM: "false"
+      OMP_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+    volumes:
+      - ..:/workspace
+      - ${HOME}/.cache/huggingface:/root/.cache/huggingface
+    command: bash

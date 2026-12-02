@@ -1,0 +1,31 @@
+# Git and local environments
+.git
+.venv
+venv
+__pycache__
+*.py[cod]
+.DS_Store
+
+# Data and generated artifacts
+data/
+models/
+results/
+figures/
+reports/
+notebooks/
+
+# Hugging Face and ML caches
+.cache/
+.cache_huggingface/
+huggingface/
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.onnx
+
+# Temporary files
+*.log
+*.tmp
+*.bak
+.DS_Store
