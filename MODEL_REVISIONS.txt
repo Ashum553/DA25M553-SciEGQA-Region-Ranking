@@ -1,0 +1,29 @@
+# SciEGQA pretrained model revision lock
+
+Python environment used for capture: Python 3.11.0
+
+## Models
+
+Model ID: BAAI/bge-m3
+Cached main revision: 5617a9f61b028005a4858fdac845db406aefb181
+Additional cached revision: 9a0624b896d81da7492a910ffa53731274b6cf3d
+
+Model ID: openai/clip-vit-base-patch32
+Cached main revision: 3d74acf9a28c67741b2f4f2ea7635f0aaf6f0268
+Additional cached revision: c237dc49a33fc61debc9276459120b7eac67e7ef
+
+## Important provenance note
+
+These hashes were read from the local Hugging Face cache:
+- refs/main identifies the revision currently recorded as main in this cache.
+- refs/refs/pr/* identifies additional cached pull-request revisions.
+
+The project source scripts originally load these models by model ID without
+passing an immutable `revision=` argument. Therefore, the cache output proves
+which revisions are currently cached and referenced as main, but does not by
+itself prove which exact revision was used when historical benchmark embeddings
+were first generated.
+
+For future reproducible runs, pass the corresponding cached-main hash explicitly
+as `revision=` to SentenceTransformer.from_pretrained / the Hugging Face
+from_pretrained calls, and preserve this file with the run outputs.

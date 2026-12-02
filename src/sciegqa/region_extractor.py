@@ -530,40 +530,204 @@ def extract_text_window_candidates(
 # 5. IMAGE REGION EXTRACTION
 # ============================================================
 
-def extract_image_candidates(page, page_number, doc_name):
-    """Extract embedded PDF image placements."""
+def extract_text_line_window_candidates(
+    page,
+    page_number,
+    doc_name,
+    window_sizes=(8, 16),
+    stride=4,
+    excluded_regions=None
+):
+    """
+    Generate supplementary candidate regions from individual PDF lines.
 
+    Windows are created independently within each original PyMuPDF text
+    block. This prevents windows from crossing between separate blocks.
+
+    Coordinates and excluded_regions use PDF points. Output candidate
+    boxes use 300-DPI pixel coordinates.
+    """
+    if not window_sizes or any(size < 2 for size in window_sizes):
+        raise ValueError("Every window size must be at least 2")
+
+    if stride < 1:
+        raise ValueError("stride must be at least 1")
+
+    candidates = []
+
+    for block in page.get_text("dict")["blocks"]:
+        if block.get("type") != 0:
+            continue
+
+        block_box = list(block["bbox"])
+
+        # Exclude text blocks substantially inside detected table regions.
+        if _block_is_inside_excluded_region(
+            block_box, excluded_regions
+        ):
+            continue
+
+        lines = []
+
+        for line in block.get("lines", []):
+            line_text = " ".join(
+                span.get("text", "")
+                for span in line.get("spans", [])
+            ).strip()
+
+            if not line_text:
+                continue
+
+            line_box = list(line["bbox"])
+            if (
+                len(line_box) != 4
+                or line_box[0] >= line_box[2]
+                or line_box[1] >= line_box[3]
+            ):
+                continue
+
+            lines.append({
+                "bbox": line_box,
+                "text": line_text
+            })
+
+        # Generate windows independently within this text block.
+        for window_size in window_sizes:
+            if len(lines) < window_size:
+                continue
+
+            last_start = len(lines) - window_size
+            starts = list(range(0, last_start + 1, stride))
+
+            # Include the final complete window when stride misses it.
+            if starts[-1] != last_start:
+                starts.append(last_start)
+
+            for start in starts:
+                window = lines[start:start + window_size]
+
+                x0 = min(item["bbox"][0] for item in window)
+                y0 = min(item["bbox"][1] for item in window)
+                x1 = max(item["bbox"][2] for item in window)
+                y1 = max(item["bbox"][3] for item in window)
+
+                box = [
+                    round(x0 * SCALE),
+                    round(y0 * SCALE),
+                    round(x1 * SCALE),
+                    round(y1 * SCALE)
+                ]
+
+                window_text = " ".join(
+                    item["text"] for item in window
+                )
+
+                add_candidate(
+                    candidates,
+                    doc_name,
+                    page_number,
+                    "text_line_window",
+                    box,
+                    window_text
+                )
+
+    return candidates
+
+
+def extract_image_candidates(page, page_number, doc_name):
+    """
+    Extract displayed image placements without decoding image pixels.
+
+    PyMuPDF's get_image_rects() may fail on unusually large embedded
+    images (for example, with FzErrorLimit: Overly large image). The
+    metadata-first path avoids that decoding step. If metadata extraction
+    is unavailable, fall back to per-image placement lookup and skip only
+    the problematic image rather than aborting the page/document.
+
+    Coordinates returned by PyMuPDF are in PDF points; candidate boxes
+    are converted to the project's 300-DPI pixel coordinate system.
+    """
     candidates = []
     seen_images = set()
 
-    for image_info in page.get_images(full=True):
+    def add_image_box(bbox):
+        """Convert one PDF-point bbox to pixels and add it once."""
+        if bbox is None or len(bbox) != 4:
+            return
+
+        try:
+            box = [
+                round(float(bbox[0]) * SCALE),
+                round(float(bbox[1]) * SCALE),
+                round(float(bbox[2]) * SCALE),
+                round(float(bbox[3]) * SCALE),
+            ]
+        except (TypeError, ValueError, OverflowError):
+            return
+
+        # Reject empty, inverted, or non-finite boxes.
+        if not all(value == value and abs(value) != float("inf") for value in box):
+            return
+        if box[0] >= box[2] or box[1] >= box[3]:
+            return
+
+        key = tuple(box)
+        if key in seen_images:
+            return
+
+        seen_images.add(key)
+        add_candidate(
+            candidates,
+            doc_name,
+            page_number,
+            "image",
+            box,
+            "",
+        )
+
+    # Preferred path: retrieve placement metadata without decoding image
+    # pixels. This also includes displayed inline images.
+    try:
+        image_info = page.get_image_info(xrefs=False)
+        for info in image_info:
+            add_image_box(info.get("bbox"))
+        return candidates
+    except Exception as error:
+        print(
+            f"WARNING: Image metadata extraction failed "
+            f"for {doc_name}, page {page_number}: "
+            f"{type(error).__name__}: {error}"
+        )
+
+    # Compatibility fallback for PyMuPDF versions/files where
+    # get_image_info() is unavailable or fails. Catch errors per xref so
+    # one oversized/corrupt image cannot stop extraction of other images.
+    try:
+        image_list = page.get_images(full=True)
+    except Exception as error:
+        print(
+            f"WARNING: Could not list images "
+            f"for {doc_name}, page {page_number}: "
+            f"{type(error).__name__}: {error}"
+        )
+        return candidates
+
+    for image_info in image_list:
+        if not image_info:
+            continue
 
         xref = image_info[0]
-
-        for rect in page.get_image_rects(xref):
-
-            box = [
-                round(rect.x0 * SCALE),
-                round(rect.y0 * SCALE),
-                round(rect.x1 * SCALE),
-                round(rect.y1 * SCALE)
-            ]
-
-            key = tuple(box)
-
-            if key in seen_images:
-                continue
-
-            seen_images.add(key)
-
-            add_candidate(
-                candidates,
-                doc_name,
-                page_number,
-                "image",
-                box,
-                ""
+        try:
+            rectangles = page.get_image_rects(xref)
+            for rect in rectangles:
+                add_image_box((rect.x0, rect.y0, rect.x1, rect.y1))
+        except Exception as error:
+            print(
+                f"WARNING: Skipping problematic image xref={xref} "
+                f"in {doc_name}, page {page_number}: "
+                f"{type(error).__name__}: {error}"
             )
+            continue
 
     return candidates
 
@@ -909,6 +1073,7 @@ def extract_page_candidates(page, page_number, doc_name):
         text
         paragraph
         text_window
+        text_line_window
         image
         table
     """
@@ -973,7 +1138,20 @@ def extract_page_candidates(page, page_number, doc_name):
         )
     )
 
-    # 6. Embedded image candidates remain unchanged.
+    # 6. Supplementary line-level windows capture evidence inside large
+    #    PyMuPDF text blocks. They use the same table exclusions.
+    candidates.extend(
+        extract_text_line_window_candidates(
+            page,
+            page_number,
+            doc_name,
+            window_sizes=(8, 16),
+            stride=4,
+            excluded_regions=table_regions
+        )
+    )
+
+    # 7. Embedded image candidates remain unchanged.
     candidates.extend(
         extract_image_candidates(
             page,

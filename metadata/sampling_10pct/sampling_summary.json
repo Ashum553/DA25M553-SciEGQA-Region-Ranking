@@ -1,0 +1,66 @@
+{
+  "method": "document-level, multi-label category-balanced greedy sampling",
+  "fraction": 0.1,
+  "seed": 553,
+  "intentional_exclusions": [
+    "2412.20605"
+  ],
+  "splits": {
+    "train": {
+      "manifest_documents": 2793,
+      "eligible_documents": 2792,
+      "selected_documents": 279,
+      "target_documents": 279,
+      "forced_existing_cache_documents": 84,
+      "excluded_quality_documents": 1,
+      "selected_category_document_frequency": {
+        "cs": 32,
+        "econ": 44,
+        "eess": 21,
+        "math": 20,
+        "physics": 27,
+        "q-bio": 52,
+        "q-fin": 60,
+        "stat": 29
+      },
+      "eligible_category_document_frequency": {
+        "cs": 311,
+        "econ": 439,
+        "eess": 210,
+        "math": 192,
+        "physics": 263,
+        "q-bio": 518,
+        "q-fin": 595,
+        "stat": 270
+      }
+    },
+    "validation": {
+      "manifest_documents": 698,
+      "eligible_documents": 698,
+      "selected_documents": 70,
+      "target_documents": 70,
+      "forced_existing_cache_documents": 0,
+      "excluded_quality_documents": 0,
+      "selected_category_document_frequency": {
+        "cs": 13,
+        "econ": 33,
+        "eess": 8,
+        "math": 9,
+        "physics": 8,
+        "q-bio": 16,
+        "q-fin": 37,
+        "stat": 10
+      },
+      "eligible_category_document_frequency": {
+        "cs": 99,
+        "econ": 136,
+        "eess": 78,
+        "math": 60,
+        "physics": 74,
+        "q-bio": 152,
+        "q-fin": 188,
+        "stat": 82
+      }
+    }
+  }
+}

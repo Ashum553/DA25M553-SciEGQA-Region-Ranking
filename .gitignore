@@ -4,9 +4,14 @@ __pycache__/
 .venv/
 venv/
 .env
+*.egg-info/
 
 # macOS
 .DS_Store
+
+# IDE
+.vscode/
+.idea/
 
 # Dataset files
 data/raw/*
@@ -17,21 +22,27 @@ data/samples/*
 !data/raw/README.md
 !data/processed/README.md
 
-# Model weights and caches
+# Models and checkpoints
 models/
 checkpoints/
-.cache/
 *.safetensors
 *.pt
 *.pth
 
+# Model and embedding caches
+.cache/
+**/.cache/
+huggingface_cache/
+hf_cache/
+**/models--*/
+
 # Experiment outputs
 logs/
 *.log
+results/*
+figures/*
+tmp/
+temp/
 
 # Jupyter
 .ipynb_checkpoints/
-
-# IDE
-.vscode/
-.idea/

@@ -1,0 +1,63 @@
+{
+  "dataset": "SciEGQA",
+  "split_method": "document_level_greedy_multilabel",
+  "validation_ratio": 0.2,
+  "random_seed": 553,
+  "original_training_documents": 3494,
+  "original_training_questions": 30780,
+  "overlap_documents": 3,
+  "excluded_document_ids": [
+    "2412.16927",
+    "2412.19024",
+    "2412.20176"
+  ],
+  "excluded_training_questions": 10,
+  "excluded_benchmark_questions": 66,
+  "development_documents": 3491,
+  "development_questions": 30770,
+  "training_documents": 2793,
+  "validation_documents": 698,
+  "training_questions": 23719,
+  "validation_questions": 7051,
+  "benchmark_documents": 80,
+  "benchmark_questions": 1623,
+  "benchmark_overlap_with_development": 0,
+  "training_validation_document_overlap": 0,
+  "category_targets": {
+    "cs": 82,
+    "q-fin": 157,
+    "q-bio": 134,
+    "physics": 67,
+    "eess": 58,
+    "econ": 115,
+    "math": 50,
+    "stat": 71
+  },
+  "category_distribution": {
+    "train": {
+      "cs": 311,
+      "econ": 439,
+      "eess": 210,
+      "math": 192,
+      "physics": 263,
+      "q-bio": 518,
+      "q-fin": 595,
+      "stat": 271
+    },
+    "validation": {
+      "cs": 99,
+      "econ": 136,
+      "eess": 78,
+      "math": 60,
+      "physics": 74,
+      "q-bio": 152,
+      "q-fin": 188,
+      "stat": 82
+    }
+  },
+  "source_sha256": "7eb895fb913ffb607e3b41b01ec66e651685ad9404d230972fd987ba7f005e84",
+  "benchmark_sha256": "338b701830495b984acca753e5b5065b35a7566c308f2d5c81f76b8401a3053f",
+  "manifest_document_count": 3494,
+  "question_count_reconciled": true,
+  "original_datasets_modified": false
+}
